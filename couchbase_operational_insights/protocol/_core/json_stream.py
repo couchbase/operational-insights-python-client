@@ -50,6 +50,7 @@ class JsonStream:
         self._http_stream_buffer_size = stream_config.http_stream_buffer_size
         self._http_response_buffer = bytearray()
         self._http_stream_exhausted = False
+        self._stopped = False
 
         # logging
         self._log_handler = logger_handler
@@ -84,7 +85,7 @@ class JsonStream:
         """
         **INTERNAL**
         """
-        if self._token_stream_exhausted:
+        if self._token_stream_exhausted or self._stopped:
             return False
         if self._buffer_entire_result:
             return True
@@ -191,11 +192,23 @@ class JsonStream:
             del self._http_response_buffer[:end]
         return data
 
+    def stop_parsing(self) -> None:
+        """
+        **INTERNAL**
+        """
+        self._stopped = True
+
     def get_result(self, timeout: float) -> Optional[ParsedResult]:
         try:
             return self._results_queue.get(timeout=timeout)
         except QueueEmpty:
             self._log_message(f'Results queue empty after waiting {timeout} seconds', LogLevel.WARNING)
+            return None
+
+    def get_result_nowait(self) -> Optional[ParsedResult]:
+        try:
+            return self._results_queue.get_nowait()
+        except QueueEmpty:
             return None
 
     def start_parsing(

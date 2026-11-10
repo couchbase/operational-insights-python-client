@@ -24,7 +24,7 @@ import logging
 import pathlib
 import sys
 from time import perf_counter
-from typing import Optional, Union
+from typing import Dict, Optional, Union
 from uuid import uuid4
 
 from aiohttp import web
@@ -54,12 +54,15 @@ class AsyncWebServer:
         self._app = web.Application()
         self._host = host
         self._port = port
+        # requests seen per attempt_key, for the streamed results route's fail_first instruction
+        self._attempts: Dict[str, int] = {}
         self._app.add_routes(
             [
                 web.post('/test_error', self.handle_error_request),
                 web.post('/test_results', self.handle_results_request),
                 web.post('/test_slow_results', self.handle_slow_results_request),
                 web.post('/test_streamed_results', self.handle_streamed_results_request),
+                web.get('/test_fetch_results', self.handle_streamed_results_request),
             ]
         )
 
@@ -275,10 +278,16 @@ class AsyncWebServer:
             logger.error(f'Invalid streamed results request: {e}')
             return web.Response(status=400, text='Bad Request')
 
+        if streamed_req.fail_first > 0 and streamed_req.attempt_key is not None:
+            attempt = self._attempts.get(streamed_req.attempt_key, 0) + 1
+            self._attempts[streamed_req.attempt_key] = attempt
+            if attempt <= streamed_req.fail_first:
+                return web.Response(status=503, text='Service Unavailable')
+
         if streamed_req.header_delay > 0:
             await asyncio.sleep(streamed_req.header_delay)
         response = web.StreamResponse(
-            status=200,
+            status=streamed_req.status,
             headers={'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked', 'Cache-Control': 'no-cache'},
         )
         await response.prepare(request)
