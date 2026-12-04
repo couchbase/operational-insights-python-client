@@ -138,6 +138,10 @@ class ServerStreamedResultsRequest:
         row_delay: Seconds to wait before sending each row.
         stall_after: Number of rows after which the server stops sending, for ``stall`` seconds.
         stall: Seconds to stop sending after ``stall_after`` rows.
+        status: HTTP status code of the response.
+        fail_first: Number of requests with the same ``attempt_key`` that get an immediate HTTP 503 before the
+            response above is sent, so tests can make the SDK retry.
+        attempt_key: Key the server counts requests under for ``fail_first``.
     """
 
     row_count: int
@@ -145,6 +149,9 @@ class ServerStreamedResultsRequest:
     row_delay: float = 0.0
     stall_after: Optional[int] = None
     stall: float = 0.0
+    status: int = 200
+    fail_first: int = 0
+    attempt_key: Optional[str] = None
 
     @classmethod
     def from_json(cls, json_data: Dict[str, Any]) -> ServerStreamedResultsRequest:
@@ -160,4 +167,20 @@ class ServerStreamedResultsRequest:
             if not isinstance(value, (int, float)):
                 raise ValueError(f'Invalid "{key}" value: {value}. Must be a number.')
             delays[key] = float(value)
-        return cls(row_count=row_count, stall_after=stall_after, **delays)
+        status = json_data.get('status', 200)
+        if not isinstance(status, int):
+            raise ValueError(f'Invalid "status" value: {status}. Must be an integer.')
+        fail_first = json_data.get('fail_first', 0)
+        if not isinstance(fail_first, int):
+            raise ValueError(f'Invalid "fail_first" value: {fail_first}. Must be an integer.')
+        attempt_key = json_data.get('attempt_key', None)
+        if fail_first > 0 and not isinstance(attempt_key, str):
+            raise ValueError('Missing "attempt_key" in JSON data, it is required with "fail_first".')
+        return cls(
+            row_count=row_count,
+            stall_after=stall_after,
+            status=status,
+            fail_first=fail_first,
+            attempt_key=attempt_key,
+            **delays,
+        )
