@@ -134,13 +134,13 @@ class ServerStreamedResultsRequest:
 
     Args:
         row_count: Number of rows to send.
-        header_delay: Seconds to wait before sending the response headers.
+        header_delay: Seconds to wait before sending the response headers, including those of a ``fail_first`` HTTP 503.
         row_delay: Seconds to wait before sending each row.
         stall_after: Number of rows after which the server stops sending, for ``stall`` seconds.
         stall: Seconds to stop sending after ``stall_after`` rows.
         status: HTTP status code of the response.
-        fail_first: Number of requests with the same ``attempt_key`` that get an immediate HTTP 503 before the
-            response above is sent, so tests can make the SDK retry.
+        fail_first: Number of requests with the same ``attempt_key`` that get an HTTP 503 before the response above
+            is sent, so tests can make the SDK retry.
         attempt_key: Key the server counts requests under for ``fail_first``.
     """
 

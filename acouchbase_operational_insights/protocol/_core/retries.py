@@ -124,7 +124,9 @@ class AsyncRetryHandler:
                     raise err from None
                 except TimeoutException as ex:
                     # ConnectTimeout is retried above. The other transport timeouts are capped at the time left before
-                    # the request deadline, so any of them (read, write or pool) means the request timed out
+                    # the request deadline, so any of them (read, write or pool) means the request timed out. Fetch
+                    # results has no request deadline; its read timeout is FetchResultsOptions.read_timeout, which is
+                    # not retried
                     await self._request_context.shutdown(type(ex), ex, ex.__traceback__)
                     raise TimeoutError(
                         message='Request timed out.', context=str(self._request_context.error_context)
