@@ -216,7 +216,6 @@ class HttpStreamingResponse:
 
         self._request_context.initialize()
         self._core_response = self._request_context.send_request()
-        self._request_context.end_time_to_first_byte_deadline()
         if self._request_context.cancelled:
             raise CancelledError('Request was cancelled.')
         self._request_context.start_stream(self._core_response)

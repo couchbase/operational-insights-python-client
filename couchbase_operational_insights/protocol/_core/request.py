@@ -38,6 +38,7 @@ from uuid import uuid4
 from couchbase_operational_insights.common.deserializer import Deserializer
 from couchbase_operational_insights.common.options import FetchResultsOptions, QueryOptions, StartQueryOptions
 from couchbase_operational_insights.common.request import RequestURL
+from couchbase_operational_insights.protocol.connection import DEFAULT_FETCH_RESULTS_READ_TIMEOUT
 from couchbase_operational_insights.protocol.options import (
     QueryOptionsTransformedKwargs,
     StartQueryOptionsTransformedKwargs,
@@ -204,11 +205,10 @@ class _RequestBuilder:
         q_opts = self._opts_builder.build_options(FetchResultsOptions, kwargs, options)
         base_request = self.build_request_from_handle(handle)
         deserializer = q_opts.pop('deserializer', None) or self._conn_details.default_deserializer
-        # only bounds the time to first byte. Once the response starts, the read timeout is reset to the HTTP client's
-        # read timeout, which acts as the idle timeout for the stream.
-        timeout = q_opts.pop('timeout', None)
-        if timeout:
-            base_request.extensions['timeout']['read'] = timeout
+        # the HTTP client's read timeout bounds each wait for data, including the start of the response, for the
+        # whole stream. There is no deadline for the request as a whole.
+        read_timeout = q_opts.pop('read_timeout', None)
+        base_request.extensions['timeout']['read'] = read_timeout or DEFAULT_FETCH_RESULTS_READ_TIMEOUT
         max_retries = self._conn_details.get_max_retries()
         return FetchResultsRequest(
             url=base_request.url,

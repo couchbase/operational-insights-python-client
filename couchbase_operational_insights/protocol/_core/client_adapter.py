@@ -33,7 +33,7 @@ from couchbase_operational_insights.common.logging import (
 from couchbase_operational_insights.protocol import PYCBOI_VERSION
 from couchbase_operational_insights.protocol._core.auth import DynamicCredentialAuth
 from couchbase_operational_insights.protocol._core.request import HttpRequest
-from couchbase_operational_insights.protocol.connection import HTTP_CLIENT_TIMEOUT, _ConnectionDetails
+from couchbase_operational_insights.protocol.connection import _ConnectionDetails
 from couchbase_operational_insights.protocol.options import OptionsBuilder
 
 
@@ -156,13 +156,11 @@ class _ClientAdapter:
             transport = None
             if self._http_transport_cls is not None:
                 transport = self._http_transport_cls(verify=self._conn_details.ssl_context)
-            return Client(
-                verify=self._conn_details.ssl_context, auth=auth, transport=transport, timeout=HTTP_CLIENT_TIMEOUT
-            )
+            return Client(verify=self._conn_details.ssl_context, auth=auth, transport=transport)
         transport = None
         if self._http_transport_cls is not None:
             transport = self._http_transport_cls()
-        return Client(auth=auth, transport=transport, timeout=HTTP_CLIENT_TIMEOUT)
+        return Client(auth=auth, transport=transport)
 
     def create_client(self) -> None:
         """

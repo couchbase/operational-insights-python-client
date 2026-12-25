@@ -79,11 +79,9 @@ class FetchResultsOptions(FetchResultsOptionsBase):
 
     Args:
         deserializer (Optional[Deserializer]): Specifies a :class:`~couchbase_operational_insights.deserializer.Deserializer` to apply to results.  Defaults to `None` (:class:`~couchbase_operational_insights.deserializer.DefaultJsonDeserializer`).
-        timeout (Optional[timedelta]): **VOLATILE** Set to configure the time allowed for the results response to start
-            (time to first byte).  Once the response starts, this timeout no longer applies; the SDK relies on its HTTP
-            client's read timeout to raise a ``TimeoutError`` if the response stalls.  With the synchronous API, each phase of the HTTP request (e.g. connecting, waiting for
-            the response) is limited separately, so a slow response can raise the ``TimeoutError`` somewhat after this
-            timeout.  Defaults to `None` (the cluster's ``handle_request_timeout``, 10s).
+        read_timeout (Optional[timedelta]): **VOLATILE** Set to configure the maximum time to wait for each read of data from the server,
+            including the wait for the results response to start.  If no data arrives within this time, a ``TimeoutError`` is raised.
+            It does not limit the results stream as a whole: as long as the server keeps sending data, the stream continues.  Defaults to `None` (30s).
     """  # noqa: E501
 
 
@@ -164,7 +162,8 @@ class TimeoutOptions(TimeoutOptionsBase):
 
     Args:
         connect_timeout (Optional[timedelta]): Set to configure the period of time allowed to make a connection. Defaults to `None` (10s).
-        handle_request_timeout (Optional[timedelta]): Set to configure the period of time allowed for HTTP requests when using the server asynchronous requests API. Defaults to `None` (10s).
+        handle_request_timeout (Optional[timedelta]): Set to configure the period of time allowed for HTTP requests when using the server asynchronous requests API,
+            except fetching results (see :class:`.FetchResultsOptions` ``read_timeout``). Defaults to `None` (10s).
         query_timeout (Optional[timedelta]): Set to configure the period of time allowed for query operations. Defaults to `None` (10m).
     """  # noqa: E501
 

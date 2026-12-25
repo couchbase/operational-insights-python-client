@@ -278,14 +278,14 @@ class AsyncWebServer:
             logger.error(f'Invalid streamed results request: {e}')
             return web.Response(status=400, text='Bad Request')
 
+        if streamed_req.header_delay > 0:
+            await asyncio.sleep(streamed_req.header_delay)
+
         if streamed_req.fail_first > 0 and streamed_req.attempt_key is not None:
             attempt = self._attempts.get(streamed_req.attempt_key, 0) + 1
             self._attempts[streamed_req.attempt_key] = attempt
             if attempt <= streamed_req.fail_first:
                 return web.Response(status=503, text='Service Unavailable')
-
-        if streamed_req.header_delay > 0:
-            await asyncio.sleep(streamed_req.header_delay)
         response = web.StreamResponse(
             status=streamed_req.status,
             headers={'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked', 'Cache-Control': 'no-cache'},

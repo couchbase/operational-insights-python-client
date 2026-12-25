@@ -24,8 +24,8 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, Lis
 from uuid import uuid4
 
 import anyio
+from httpx2 import ConnectTimeout, TimeoutException
 from httpx2 import Response as HttpCoreResponse
-from httpx2 import TimeoutException
 
 from acouchbase_operational_insights.protocol._core.anyio_utils import AsyncBackend, current_async_library, get_time
 from acouchbase_operational_insights.protocol._core.async_json_stream import AsyncJsonStream
@@ -152,6 +152,15 @@ class AsyncRequestContext:
             # must still be exited, so the context is not shut down again until then.
             self._shutdown = False
         self._request_state = RequestState.Started
+        if isinstance(self._request, FetchResultsRequest):
+            # The HTTP client's read timeout bounds each wait for data, so the request as a whole has no deadline
+            read_timeout = (self._request.get_request_timeouts() or {}).get('read', None)
+            self.log_message(
+                'Request context initialized',
+                LogLevel.DEBUG,
+                message_data={'read_timeout': f'{read_timeout}', 'request_deadline': f'{self._request_deadline}'},
+            )
+            return
         if self._request_deadline != math.inf:
             # A retry of a non-streaming request; the deadline must cover every attempt, so keep the original
             self.log_message(
@@ -250,9 +259,9 @@ class AsyncRequestContext:
         self, enable_trace_handling: Optional[bool] = False, ignore_not_found_status: Optional[bool] = False
     ) -> HttpCoreResponse:
         self._error_context.update_num_attempts()
-        # The transport timeouts apply to each phase of the request and name resolution has none, so neither bounds
-        # the attempt as a whole (e.g. a response that trickles in resets the read timeout on every chunk). Cancel
-        # the attempt at the deadline.
+        # The transport timeouts (and the connect timeout on name resolution) apply to each phase of the request, so
+        # none bounds the attempt as a whole (e.g. a response that trickles in resets the read timeout on every
+        # chunk). Cancel the attempt at the deadline.
         with anyio.CancelScope(deadline=self._request_deadline) as scope:
             response = await self._resolve_and_send_request(enable_trace_handling=enable_trace_handling)
         if scope.cancelled_caught:
@@ -268,7 +277,14 @@ class AsyncRequestContext:
         return response
 
     async def _resolve_and_send_request(self, enable_trace_handling: Optional[bool] = False) -> HttpCoreResponse:
-        ip = await get_request_ip_async(self._request.url.host, self._request.url.port, self.log_message)
+        # Name resolution is part of connecting, but the HTTP client's connect timeout does not cover it. Bound it
+        # with the connect timeout, so a stalled resolver cannot hang a request without a deadline (fetch results).
+        connect_timeout = (self._request.get_request_timeouts() or {}).get('connect', None)
+        with anyio.move_on_after(connect_timeout) as resolve_scope:
+            ip = await get_request_ip_async(self._request.url.host, self._request.url.port, self.log_message)
+        if resolve_scope.cancelled_caught:
+            # retried like any other connect timeout
+            raise ConnectTimeout(f'Name resolution for {self._request.url.host} timed out after {connect_timeout}s.')
         if self._request.path and not self._request.path.isspace():
             req_path = f'{self._request.path}'
         else:
@@ -335,6 +351,8 @@ class AsyncRequestContext:
     def _limit_timeouts_to_deadline(self) -> None:
         # The request deadline covers every attempt, so cap each transport timeout at the time left before it.
         # Otherwise a retry sent just before the deadline could run for another full timeout.
+        if self._request_deadline == math.inf:
+            return
         current_time = get_time()
         remaining = self._request_deadline - current_time
         if remaining <= 0:
@@ -422,7 +440,6 @@ class AsyncStreamingRequestContext(AsyncRequestContext):
         self._stage_error: Optional[Exception] = None
         self._stage_scope: Optional[anyio.CancelScope] = None
         self._deserializer = request.deserializer
-        self._time_to_first_byte_ended = False
 
     @property
     def has_stage_completed(self) -> bool:
@@ -454,25 +471,6 @@ class AsyncStreamingRequestContext(AsyncRequestContext):
         if not self._deserializer:
             raise RuntimeError('No deserializer found for this request context.')
         return self._deserializer.deserialize(result)
-
-    def end_time_to_first_byte_deadline(self) -> None:
-        """
-        **INTERNAL**
-
-        A fetch results timeout only bounds the time to the first byte. Once the response starts, the HTTP client's read
-        timeout is reset to the HTTP client's own read timeout. The deadline is kept, so a retry enforces it again.
-        """
-        if not isinstance(self._request, FetchResultsRequest):
-            return
-        self.log_message(
-            'Response started, ending the time to first byte deadline',
-            LogLevel.DEBUG,
-            message_data={'request_deadline': f'{self._request_deadline}'},
-        )
-        self._time_to_first_byte_ended = True
-        # the HTTP client reads the read timeout again when the body read starts, so this applies to the stream
-        timeouts = cast(Dict[str, Optional[float]], self._request.get_request_timeouts() or {})
-        timeouts['read'] = self._client_adapter.client.timeout.read
 
     def raise_if_stage_failed(self) -> None:
         if self._stage_error is not None:
@@ -551,13 +549,6 @@ class AsyncStreamingRequestContext(AsyncRequestContext):
             # we move to iterating rows
             self._request_state = RequestState.StreamingResults
 
-    def _check_timed_out(self) -> None:
-        # set by end_time_to_first_byte_deadline() once a fetch results response starts. Past that point the
-        # request deadline no longer applies, and stalls are caught by the HTTP client's read (idle) timeout
-        if self._time_to_first_byte_ended:
-            return
-        super()._check_timed_out()
-
     async def _execute(
         self,
         json_stream: AsyncJsonStream,
@@ -611,12 +602,6 @@ class AsyncStreamingRequestContext(AsyncRequestContext):
         self._request_state = RequestState.ResetAndNotStarted
         self._stage_completed = None
         self._stage_error = None
-        if self._time_to_first_byte_ended:
-            # the previous response started, so its read timeout is the HTTP client's. Clear it so the retry's wait
-            # for the first byte is capped to the time left before the deadline instead
-            timeouts = cast(Dict[str, Optional[float]], self._request.get_request_timeouts() or {})
-            timeouts['read'] = None
-        self._time_to_first_byte_ended = False
         self._cancel_scope_deadline_updated = False
 
     def _start_next_stage(

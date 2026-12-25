@@ -61,17 +61,16 @@ class TestServerTestSuite:
         'test_error_retriable_http503',
         'test_error_retriable_http503_with_rows',
         'test_error_timeout',
-        'test_fetch_results_idle_timeout_not_reduced_by_deadline',
-        'test_fetch_results_idle_timeout_not_set_by_timeout',
-        'test_fetch_results_iteration_not_bounded_by_timeout',
-        'test_fetch_results_late_response_times_out',
-        'test_fetch_results_retry_restores_time_to_first_byte_timeout',
         'test_query_timeout_before_first_row_shuts_down',
         'test_fetch_results_resumes_parsing_after_rows_drained',
+        'test_fetch_results_read_timeout_before_response_starts',
+        'test_fetch_results_read_timeout_default',
+        'test_fetch_results_read_timeout_not_from_handle_request_timeout',
+        'test_fetch_results_retries_get_fresh_read_timeout',
+        'test_fetch_results_stall_within_read_timeout',
+        'test_fetch_results_stream_not_bounded_by_read_timeout',
         'test_fetch_results_stall_before_first_row_times_out',
         'test_fetch_results_stream_stall_times_out',
-        'test_fetch_results_time_to_first_byte_timeout',
-        'test_fetch_results_timeout_overrides_handle_request_timeout',
         'test_results_object_values',
         'test_results_raw_values',
         'test_stream_cancel_while_waiting_for_row',
@@ -303,14 +302,10 @@ class TestServerTestSuite:
         monkeypatch: pytest.MonkeyPatch,
         handle_request_timeout: float,
         stream_config: Optional[JsonStreamConfig] = None,
-        client_timeout: Optional[float] = None,
     ) -> BlockingQueryResultHandle:
         # The handle path points at the test server's fetch results route, which mimics a results handle.
         impl = test_env.cluster._impl  # type: ignore[attr-defined]
         monkeypatch.setattr(impl._request_builder, '_handle_request_timeout', handle_request_timeout)
-        if client_timeout is not None:
-            # the HTTP client's own timeout is internal (HTTP_CLIENT_TIMEOUT), so tests shorten it on the client
-            monkeypatch.setattr(impl.client_adapter.client, 'timeout', client_timeout)
         return BlockingQueryResultHandle(
             impl.client_adapter,
             impl._request_builder,
@@ -340,46 +335,104 @@ class TestServerTestSuite:
             # close() takes the core response, so it is gone once the response is closed
             assert hasattr(resp, '_core_response') is False
 
-    @pytest.mark.parametrize('set_timeout', [False, True])
-    def test_fetch_results_iteration_not_bounded_by_timeout(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch, set_timeout: bool
+    @pytest.mark.parametrize('read_timeout', [None, 1])
+    def test_fetch_results_stream_not_bounded_by_read_timeout(
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch, read_timeout: Optional[float]
     ) -> None:
-        # The timeout only bounds the time to the first byte, so iterating slowly past it must not time out.
+        # read_timeout bounds each wait for data, not the stream as a whole. The server sends a row every 0.25s and the
+        # application waits between rows, so the stream takes longer than read_timeout but never stalls.
         handle = self._get_fetch_results_handle(test_env, monkeypatch, 1)
         row_count = 8
-        test_env.update_request_json({'row_count': row_count})
-        opts = FetchResultsOptions(timeout=timedelta(seconds=1)) if set_timeout else None
+        test_env.update_request_json({'row_count': row_count, 'row_delay': 0.25})
+        opts = None if read_timeout is None else FetchResultsOptions(read_timeout=timedelta(seconds=read_timeout))
         start = time.monotonic()
         result = handle.fetch_results(opts)
         count = 0
         for row in result.rows():
             assert row is not None
             count += 1
-            time.sleep(0.25)
+            time.sleep(0.1)
         elapsed = time.monotonic() - start
 
         assert count == row_count
         assert elapsed > 1.5
         assert result.metadata() is not None
 
-    def test_fetch_results_late_response_times_out(
+    def test_fetch_results_read_timeout_default(
         self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Each transport timeout is capped separately, so a slow connect plus a slow response can pass the deadline
-        # without either timing out. A longer read timeout stands in for that.
-        limit_timeouts = RequestContext._limit_timeouts_to_deadline
+        # The default is a fixed 30s, independent of the cluster's handle_request_timeout.
+        builder = test_env.cluster._impl._request_builder  # type: ignore[attr-defined]
+        monkeypatch.setattr(builder, '_handle_request_timeout', 1)
+        req = builder.build_fetch_results_request('/test_fetch_results')
+        assert req.get_request_timeouts()['read'] == 30
+        req = builder.build_fetch_results_request(
+            '/test_fetch_results', FetchResultsOptions(read_timeout=timedelta(seconds=2))
+        )
+        assert req.get_request_timeouts()['read'] == 2
+        req = builder.build_fetch_results_request('/test_fetch_results', read_timeout=timedelta(seconds=3))
+        assert req.get_request_timeouts()['read'] == 3
 
-        def limit_timeouts_with_long_read(ctx: RequestContext) -> None:
-            limit_timeouts(ctx)
-            ctx._request.get_request_timeouts()['read'] = 5  # type: ignore[index]
+    def test_fetch_results_read_timeout_before_response_starts(
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # read_timeout includes the wait for the response to start. The timeout is not retried.
+        client_adapter = test_env.cluster._impl.client_adapter  # type: ignore[attr-defined]
+        send_request: Callable[..., Any] = client_adapter.send_request
+        num_sent = 0
 
-        monkeypatch.setattr(RequestContext, '_limit_timeouts_to_deadline', limit_timeouts_with_long_read)
-        responses = self._track_streaming_responses(monkeypatch)
+        def count_sends(request: HttpRequest, stream: Optional[bool] = True) -> Any:
+            nonlocal num_sent
+            num_sent += 1
+            return send_request(request, stream=stream)
+
+        monkeypatch.setattr(client_adapter, 'send_request', count_sends)
         handle = self._get_fetch_results_handle(test_env, monkeypatch, 10)
-        test_env.update_request_json({'row_count': 5, 'header_delay': 2})
+        test_env.update_request_json({'row_count': 5, 'header_delay': 3})
+        start = time.monotonic()
         with pytest.raises(TimeoutError):
-            handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=1)))
-        self._assert_responses_shutdown(responses)
+            handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=1)))
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 2.5
+        assert num_sent == 1
+
+    def test_fetch_results_read_timeout_not_from_handle_request_timeout(
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The response starts after the cluster's handle_request_timeout, but within the default read_timeout.
+        handle = self._get_fetch_results_handle(test_env, monkeypatch, 1)
+        row_count = 5
+        test_env.update_request_json({'row_count': row_count, 'header_delay': 1.5})
+        result = handle.fetch_results()
+        assert len(list(result.rows())) == row_count
+
+    def test_fetch_results_retries_get_fresh_read_timeout(
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Each attempt's response starts within read_timeout, but the two HTTP 503s and the final response together
+        # take longer than it. Each attempt gets a fresh read_timeout, so the request succeeds.
+        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10)
+        row_count = 5
+        test_env.update_request_json(
+            {'row_count': row_count, 'header_delay': 0.6, 'fail_first': 2, 'attempt_key': str(uuid4())}
+        )
+        start = time.monotonic()
+        result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=1)))
+        assert len(list(result.rows())) == row_count
+        elapsed = time.monotonic() - start
+
+        assert elapsed > 1.5
+
+    def test_fetch_results_stall_within_read_timeout(
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A stall longer than the cluster's handle_request_timeout, but within read_timeout, does not time out.
+        handle = self._get_fetch_results_handle(test_env, monkeypatch, 1)
+        row_count = 10
+        test_env.update_request_json({'row_count': row_count, 'stall_after': 3, 'stall': 1.5})
+        result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=3)))
+        assert len(list(result.rows())) == row_count
 
     def test_query_timeout_before_first_row_shuts_down(
         self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
@@ -400,73 +453,6 @@ class TestServerTestSuite:
             test_env.cluster_or_scope.execute_query('SELECT 1', QueryOptions(timeout=timedelta(seconds=1)))
         self._assert_responses_shutdown(responses)
 
-    def test_fetch_results_idle_timeout_not_reduced_by_deadline(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The read timeout is capped to the time left before the deadline. A short cap stands in for a slow start, and
-        # the stream must still use the HTTP client's read timeout for gaps between rows.
-        limit_timeouts = RequestContext._limit_timeouts_to_deadline
-
-        def limit_timeouts_with_short_read(ctx: RequestContext) -> None:
-            limit_timeouts(ctx)
-            ctx._request.get_request_timeouts()['read'] = 0.2  # type: ignore[index]
-
-        monkeypatch.setattr(RequestContext, '_limit_timeouts_to_deadline', limit_timeouts_with_short_read)
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10)
-        row_count = 10
-        test_env.update_request_json({'row_count': row_count, 'stall_after': 3, 'stall': 0.6})
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=2)))
-        assert len(list(result.rows())) == row_count
-
-    def test_fetch_results_idle_timeout_not_set_by_timeout(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The fetch results timeout only bounds the time to first byte, so a stall longer than it, but within the
-        # HTTP client's read timeout, must not time out.
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10, client_timeout=3)
-        row_count = 10
-        test_env.update_request_json({'row_count': row_count, 'stall_after': 3, 'stall': 1.5})
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=1)))
-        assert len(list(result.rows())) == row_count
-
-    def test_fetch_results_time_to_first_byte_timeout(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10)
-        test_env.update_request_json({'row_count': 5, 'header_delay': 3})
-        start = time.monotonic()
-        with pytest.raises(TimeoutError):
-            handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=1)))
-        elapsed = time.monotonic() - start
-
-        assert elapsed < 2.5
-
-    def test_fetch_results_retry_restores_time_to_first_byte_timeout(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The first attempt gets an HTTP 503, which starts the response and so switches its read timeout to the HTTP
-        # client's. The retry's response starts after that read timeout, but within the fetch results timeout.
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10, client_timeout=0.5)
-        row_count = 5
-        test_env.update_request_json(
-            {'row_count': row_count, 'header_delay': 1, 'fail_first': 1, 'attempt_key': str(uuid4())}
-        )
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=3)))
-        assert len(list(result.rows())) == row_count
-
-    def test_fetch_results_timeout_overrides_handle_request_timeout(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The response starts after the cluster's handle_request_timeout, but within the fetch results timeout.
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 1)
-        row_count = 5
-        test_env.update_request_json({'row_count': row_count, 'header_delay': 1.5})
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=3)))
-        assert len(list(result.rows())) == row_count
-
-        with pytest.raises(TimeoutError):
-            handle.fetch_results()
-
     def test_fetch_results_resumes_parsing_after_rows_drained(
         self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -484,7 +470,7 @@ class TestServerTestSuite:
         )
         row_count = 10
         test_env.update_request_json({'row_count': row_count})
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=2)))
+        result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=2)))
         rows: List[Any] = []
 
         def iterate() -> None:
@@ -498,19 +484,17 @@ class TestServerTestSuite:
         assert iterate_thread.is_alive() is False, 'iteration did not resume after the buffered rows were drained'
         assert len(rows) == row_count
 
-    @pytest.mark.parametrize('set_timeout', [False, True])
     def test_fetch_results_stream_stall_times_out(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch, set_timeout: bool
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Once rows stream, a server that stops sending is caught by the HTTP client's read (idle) timeout. Neither
-        # the handle_request_timeout nor a longer fetch results timeout may loosen it. A small read buffer makes the
-        # rows before the stall available to iterate.
+        # Once rows stream, a server that stops sending for longer than read_timeout raises TimeoutError after the
+        # rows already returned. A longer handle_request_timeout does not loosen it. A small read buffer makes the rows
+        # before the stall available to iterate.
         handle = self._get_fetch_results_handle(
-            test_env, monkeypatch, 10, stream_config=JsonStreamConfig(http_stream_buffer_size=16), client_timeout=1
+            test_env, monkeypatch, 10, stream_config=JsonStreamConfig(http_stream_buffer_size=16)
         )
         test_env.update_request_json({'row_count': 10, 'stall_after': 3, 'stall': 5})
-        opts = FetchResultsOptions(timeout=timedelta(seconds=5)) if set_timeout else None
-        result = handle.fetch_results(opts)
+        result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=1)))
         count = 0
         start = time.monotonic()
         with pytest.raises(TimeoutError):
@@ -524,18 +508,15 @@ class TestServerTestSuite:
         assert elapsed < 4
         test_env.assert_streaming_response_state(result)
 
-    @pytest.mark.parametrize('set_timeout', [False, True])
     def test_fetch_results_stall_before_first_row_times_out(
-        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch, set_timeout: bool
+        self, test_env: BlockingTestEnvironment, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # The response has started, so the time to first byte deadline has ended. The HTTP client's read (idle)
-        # timeout still stops a server that sends nothing after the headers.
-        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10, client_timeout=1)
+        # The response has started, but the server sends nothing after the headers. read_timeout still applies.
+        handle = self._get_fetch_results_handle(test_env, monkeypatch, 10)
         test_env.update_request_json({'row_count': 10, 'stall_after': 0, 'stall': 5})
-        opts = FetchResultsOptions(timeout=timedelta(seconds=5)) if set_timeout else None
         start = time.monotonic()
         with pytest.raises(TimeoutError):
-            result = handle.fetch_results(opts)
+            result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=1)))
             list(result.rows())
         elapsed = time.monotonic() - start
 
@@ -597,7 +578,7 @@ class TestServerTestSuite:
             test_env, monkeypatch, 10, stream_config=JsonStreamConfig(http_stream_buffer_size=16)
         )
         test_env.update_request_json({'row_count': 10, 'stall_after': 3, 'stall': 30})
-        result = handle.fetch_results(FetchResultsOptions(timeout=timedelta(seconds=10)))
+        result = handle.fetch_results(FetchResultsOptions(read_timeout=timedelta(seconds=10)))
         rows: List[Any] = []
         errors: List[Exception] = []
 

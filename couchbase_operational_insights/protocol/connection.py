@@ -58,9 +58,9 @@ DEFAULT_TIMEOUTS: DefaultTimeouts = {
 
 DEFAULT_MAX_RETRIES: int = 7
 
-# The HTTP client's own timeouts. Requests set their timeouts explicitly, so in practice this is only the read (idle)
-# timeout for a fetch results stream once the response starts. Internal and not user-configurable.
-HTTP_CLIENT_TIMEOUT: float = 10
+# The default FetchResultsOptions.read_timeout. Longer than handle_request_timeout, as a stalled read can lose a
+# results stream that is nearly complete.
+DEFAULT_FETCH_RESULTS_READ_TIMEOUT: float = 30
 
 
 def parse_http_endpoint(http_endpoint: str) -> Tuple[RequestURL, Dict[str, List[str]]]:

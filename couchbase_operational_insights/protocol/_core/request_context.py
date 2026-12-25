@@ -169,6 +169,15 @@ class RequestContext:
             )
             return
         self._request_state = RequestState.Started
+        if isinstance(self._request, FetchResultsRequest):
+            # The HTTP client's read timeout bounds each wait for data, so the request as a whole has no deadline
+            read_timeout = (self._request.get_request_timeouts() or {}).get('read', None)
+            self.log_message(
+                'Request context initialized',
+                LogLevel.DEBUG,
+                message_data={'read_timeout': f'{read_timeout}', 'request_deadline': f'{self._request_deadline}'},
+            )
+            return
         if self._request_deadline != math.inf:
             # A retry of a non-streaming request; the deadline must cover every attempt, so keep the original
             self.log_message(
@@ -337,6 +346,8 @@ class RequestContext:
     def _limit_timeouts_to_deadline(self) -> None:
         # The request deadline covers every attempt, so cap each transport timeout at the time left before it.
         # Otherwise a retry sent just before the deadline could run for another full timeout.
+        if self._request_deadline == math.inf:
+            return
         current_time = time.monotonic()
         remaining = self._request_deadline - current_time
         if remaining <= 0:
@@ -382,7 +393,6 @@ class StreamingRequestContext(RequestContext):
         self._stage_completed_ft: Optional[Future[Any]] = None
         self._stage_notification_ft: Optional[Future[ParsedResultType]] = None
         self._deserializer = request.deserializer
-        self._time_to_first_byte_ended = False
 
     @property
     def cancel_enabled(self) -> Optional[bool]:
@@ -415,29 +425,6 @@ class StreamingRequestContext(RequestContext):
         if not self._deserializer:
             raise RuntimeError('No deserializer found for this request context.')
         return self._deserializer.deserialize(result)
-
-    def end_time_to_first_byte_deadline(self) -> None:
-        """
-        **INTERNAL**
-
-        A fetch results timeout only bounds the time to the first byte. Once the response starts, the HTTP client's read
-        timeout is reset to the HTTP client's own read timeout. The deadline is kept, so a retry enforces it again.
-        """
-        if not isinstance(self._request, FetchResultsRequest):
-            return
-        if time.monotonic() >= self._request_deadline:
-            # each transport timeout is capped separately, so their sum can pass the deadline. Keep enforcing it so
-            # a late response still times out
-            return
-        self.log_message(
-            'Response started, ending the time to first byte deadline',
-            LogLevel.DEBUG,
-            message_data={'request_deadline': f'{self._request_deadline}'},
-        )
-        self._time_to_first_byte_ended = True
-        # the HTTP client reads the read timeout again when the body read starts, so this applies to the stream
-        timeouts = cast(Dict[str, Optional[float]], self._request.get_request_timeouts() or {})
-        timeouts['read'] = self._client_adapter.client.timeout.read
 
     @property
     def has_stage_failed(self) -> bool:
@@ -553,8 +540,9 @@ class StreamingRequestContext(RequestContext):
     def wait_for_stage_notification(self) -> None:
         if self._stage_notification_ft is None:
             raise RuntimeError('Stage notification future not created for this context.')
+        # a request without a deadline (fetch results) relies on the HTTP client's read timeout to fail the stage
         timeout: Optional[float] = None
-        if not self._time_to_first_byte_ended:
+        if self._request_deadline != math.inf:
             timeout = round(self._request_deadline - time.monotonic(), 6)  # round to microseconds
             if timeout <= 0:
                 self._raise_stage_notification_timeout()
@@ -582,19 +570,6 @@ class StreamingRequestContext(RequestContext):
         self.shutdown(err)
         raise err
 
-    def _check_cancelled_or_timed_out(self) -> None:
-        # set by end_time_to_first_byte_deadline() once a fetch results response starts. Past that point the
-        # request deadline no longer applies, and stalls are caught by the HTTP client's read (idle) timeout, so only
-        # cancellation is checked
-        if self._time_to_first_byte_ended:
-            if self._request_state == RequestState.Cancelled:
-                return
-            if self._cancel_event is not None and self._cancel_event.is_set():
-                self._request_state = RequestState.Cancelled
-                self.log_message('Request has been cancelled', LogLevel.DEBUG)
-            return
-        super()._check_cancelled_or_timed_out()
-
     def _create_stage_notification_future(self) -> None:
         # TODO(PYCO-75):  custom ThreadPoolExecutor, to get a "plain" future
         if self._stage_notification_ft is not None:
@@ -610,12 +585,6 @@ class StreamingRequestContext(RequestContext):
         self._stage_completed_ft = None
         self._request_state = RequestState.ResetAndNotStarted
         self._stage_notification_ft = None
-        if self._time_to_first_byte_ended:
-            # the previous response started, so its read timeout is the HTTP client's. Clear it so the retry's wait
-            # for the first byte is capped to the time left before the deadline instead
-            timeouts = cast(Dict[str, Optional[float]], self._request.get_request_timeouts() or {})
-            timeouts['read'] = None
-        self._time_to_first_byte_ended = False
         self.log_message('Request state has been reset', LogLevel.DEBUG)
 
     def _start_next_stage(
